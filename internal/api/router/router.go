@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"ffhub-ticket/internal/api/handler/healthcheck"
+	"ffhub-ticket/internal/api/handler/misc"
 	tickethandler "ffhub-ticket/internal/api/handler/ticket"
 	"ffhub-ticket/internal/api/middleware"
 	"ffhub-ticket/internal/errs"
@@ -43,7 +44,10 @@ func InitRouter(r *gin.Engine) {
 		c.Next()
 	})
 
-	tickethandler.InitRoutes(r)
+	api := r.Group("/api/v1")
+	internal := r.Group("/api/internal")
+	misc.InitRoutes(api, internal)
+	tickethandler.InitRoutes(api, internal)
 
 	r.NoRoute(func(c *gin.Context) {
 		c.JSON(404, errs.ErrorInfo{Error: "not_found"})

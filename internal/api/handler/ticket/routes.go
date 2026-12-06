@@ -9,8 +9,8 @@ import (
 	"ffhub-ticket/internal/service/studentid"
 )
 
-func InitRoutes(r *gin.Engine) {
-	user := r.Group("/api/v1/tickets", middleware.ParseSession())
+func InitRoutes(api, internal *gin.RouterGroup) {
+	user := api.Group("/tickets", middleware.ParseSession())
 	user.POST("", httpx.Wrap("工单创建失败", createTicketHandler))
 	user.GET("", httpx.Wrap("工单列表获取失败", listMyTicketsHandler))
 	user.GET("/:ticketID", httpx.Wrap("工单获取失败", getMyTicketHandler))
@@ -19,7 +19,11 @@ func InitRoutes(r *gin.Engine) {
 	user.POST("/:ticketID/close", httpx.Wrap("工单关闭失败", closeMyTicketHandler))
 	user.POST("/:ticketID/reopen", httpx.Wrap("工单重开失败", reopenMyTicketHandler))
 
-	admin := r.Group("/api/v1/admin/tickets", middleware.ParseSession())
+	registerAdmin(api.Group("/admin/tickets", middleware.ParseSession()))
+	registerAdmin(internal.Group("/tickets", middleware.ParseSession()))
+}
+
+func registerAdmin(admin *gin.RouterGroup) {
 	admin.GET("", middleware.RequirePermission(studentid.PermTicketsList), httpx.Wrap("工单列表获取失败", listAllTicketsHandler))
 	admin.GET("/:ticketID", middleware.RequirePermission(studentid.PermTicketsRead), httpx.Wrap("工单获取失败", getAnyTicketHandler))
 	admin.GET("/:ticketID/messages", middleware.RequirePermission(studentid.PermTicketsRead), httpx.Wrap("工单消息获取失败", listAnyMessagesHandler))

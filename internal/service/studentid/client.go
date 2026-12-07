@@ -193,10 +193,10 @@ func (c *Client) GetBanned(ctx context.Context, token *Token) (bool, *errs.Error
 	if err != nil {
 		return false, errs.CreateAndLogInternalError(err, "Failed to read ban response").AppendDetails("封禁信息获取失败").Seal()
 	}
-	// 令牌缺少 user.ban.read 时按未封禁处理，避免阻断普通工单功能。
+	// 无法确认封禁状态时不能按未封禁放行，否则被封禁账号可绕过申诉限制。
 	if res.StatusCode == http.StatusForbidden {
 		slog.Warn("No permission to query ban status", "user_id", token.UserID)
-		return false, nil
+		return false, errs.PermissionDeniedError().AppendDetails("无法确认账号封禁状态").Seal()
 	}
 	if res.StatusCode != http.StatusOK {
 		return false, errs.ServiceUnavailableError().AppendDetails("student-id 封禁信息获取失败").Seal()

@@ -22,7 +22,7 @@ type Config struct {
 	StudentIDAPIBaseURL string        // student-id API 根地址，必填：STUDENT_ID_API_BASE_URL
 	StudentIDTimeout    time.Duration // student-id 请求超时，默认 10s：STUDENT_ID_TIMEOUT
 	StudentIDClaimsTTL  time.Duration // 权限缓存时长，默认 1m：STUDENT_ID_CLAIMS_TTL
-	TicketServiceSecret string        // 工单通知内部密钥：TICKET_SERVICE_SECRET
+	StudentIDAppSecret  string        // student-id 工单应用密钥，必填：FFHUB_TICKET_APP_SECRET
 
 	TrustedProxies []string // 可信反向代理列表（逗号分隔）：TRUSTED_PROXIES
 }
@@ -38,7 +38,7 @@ func LoadConfig() error {
 		StudentIDAPIBaseURL: studentIDBase,
 		StudentIDTimeout:    envDur("STUDENT_ID_TIMEOUT", 10*time.Second),
 		StudentIDClaimsTTL:  envDur("STUDENT_ID_CLAIMS_TTL", time.Minute),
-		TicketServiceSecret: os.Getenv("TICKET_SERVICE_SECRET"),
+		StudentIDAppSecret:  os.Getenv("FFHUB_TICKET_APP_SECRET"),
 	}
 	c.TrustedProxies = splitList(os.Getenv("TRUSTED_PROXIES"))
 
@@ -47,6 +47,9 @@ func LoadConfig() error {
 	}
 	if c.StudentIDAPIBaseURL == "" {
 		return fmt.Errorf("STUDENT_ID_API_BASE_URL is required")
+	}
+	if c.StudentIDAppSecret == "" {
+		return fmt.Errorf("FFHUB_TICKET_APP_SECRET is required")
 	}
 	C = c
 	return nil

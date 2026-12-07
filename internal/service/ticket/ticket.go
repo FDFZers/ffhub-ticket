@@ -57,6 +57,16 @@ func Create(ctx context.Context, session *model.Session, in *PreparedCreate) (*m
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if in.Type == model.TicketTypeAppeal {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tickets WHERE creator_user_id = $1 AND type = 'appeal')`, session.UserID).Scan(&exists); err != nil {
+			return nil, nil, errs.CreatePGError(err, "工单", "Failed to check existing appeal").AppendDetails("申诉工单查询失败")
+		}
+		if exists {
+			return nil, nil, errs.ConflictError().AppendDetails("已存在申诉工单，请重开原工单").Seal()
+		}
+	}
+
 	var (
 		ticketID int64
 		now      time.Time
@@ -215,11 +225,28 @@ func touchTicket(ctx context.Context, tx pgx.Tx, ticketID int64) error {
 	return err
 }
 
-// SetClosed 关闭或重开；asAdmin 为 true 时要求 tickets.write。
-func SetClosed(ctx context.Context, session *model.Session, ticketID int64, closed, asAdmin bool) (*model.Ticket, *errs.Error) {
+// StateUpdate 是工单状态修改请求；至少提供一个字段。
+type StateUpdate struct {
+	Status *model.TicketStatus
+	Locked *bool
+}
+
+// SetState 在事务中修改工单状态，并返回是否有实际变化。
+// 锁定后只能解锁，不能回复、关闭或重开。
+func SetState(ctx context.Context, session *model.Session, ticketID int64, update StateUpdate, asAdmin bool) (*model.Ticket, bool, *errs.Error) {
+	if update.Status == nil && update.Locked == nil {
+		return nil, false, errs.BadRequestError().AppendDetails("没有需要修改的状态")
+	}
+	if update.Status != nil && *update.Status != model.TicketStatusOpen && *update.Status != model.TicketStatusClosed {
+		return nil, false, errs.BadRequestError().AppendDetails("工单状态取值错误")
+	}
+	if !asAdmin && update.Locked != nil {
+		return nil, false, errs.ForbiddenError().AppendDetails("只有管理员可以锁定或解锁工单").Seal()
+	}
+
 	tx, e := db.R.Pool.Begin(ctx)
 	if e != nil {
-		return nil, errs.CreateAndLogInternalError(e, "Failed to begin status transaction").AppendDetails("工单状态修改失败")
+		return nil, false, errs.CreateAndLogInternalError(e, "Failed to begin state transaction").AppendDetails("工单状态修改失败")
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -229,103 +256,113 @@ func SetClosed(ctx context.Context, session *model.Session, ticketID int64, clos
 		status    string
 		locked    bool
 	)
-	err := tx.QueryRow(ctx, `SELECT creator_user_id, type::text, status::text, locked FROM tickets WHERE id = $1 FOR UPDATE`, ticketID).
+	err := tx.QueryRow(ctx, `
+SELECT creator_user_id, type::text, status::text, locked
+FROM tickets WHERE id = $1 FOR UPDATE`, ticketID).
 		Scan(&creatorID, &typ, &status, &locked)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, errs.NotFoundError().AppendDetails("工单不存在").Seal()
+		return nil, false, errs.NotFoundError().AppendDetails("工单不存在").Seal()
 	}
 	if err != nil {
-		return nil, errs.CreatePGError(err, "工单", "Failed to lock ticket").AppendDetails("工单状态修改失败")
+		return nil, false, errs.CreatePGError(err, "工单", "Failed to lock ticket").AppendDetails("工单状态修改失败")
 	}
-	ticket := &model.Ticket{ID: ticketID, CreatorUserID: creatorID, Type: model.TicketType(typ), Locked: locked}
-	if !canModifyStatus(session, ticket, asAdmin) {
-		return nil, errs.PermissionDeniedError().AppendDetails("权限不足").Seal()
-	}
-	if locked && !authz.CanWriteAny(session) {
-		return nil, errs.IllegalStateError().AppendDetails("工单已锁定，只有管理员可以操作").Seal()
+	ticket := &model.Ticket{
+		ID:            ticketID,
+		Type:          model.TicketType(typ),
+		Status:        model.TicketStatus(status),
+		Locked:        locked,
+		CreatorUserID: creatorID,
 	}
 
-	target := model.TicketStatusOpen
-	event := model.EventTypeReopened
-	if closed {
-		target = model.TicketStatusClosed
-		event = model.EventTypeClosed
+	changed := false
+	statusChanged := update.Status != nil && *update.Status != ticket.Status
+	if statusChanged {
+		if ticket.Locked {
+			return nil, false, errs.IllegalStateError().AppendDetails("工单已锁定，请先解锁").Seal()
+		}
+		if *update.Status == model.TicketStatusClosed {
+			if !authz.CanClose(session, ticket) {
+				return nil, false, errs.PermissionDeniedError().AppendDetails("权限不足").Seal()
+			}
+		} else if !authz.CanReopen(session, ticket) {
+			return nil, false, errs.PermissionDeniedError().AppendDetails("权限不足").Seal()
+		}
 	}
-	if model.TicketStatus(status) != target {
-		if closed {
-			_, err = tx.Exec(ctx, `
+	if statusChanged {
+		if *update.Status == model.TicketStatusClosed {
+			if _, err := tx.Exec(ctx, `
 UPDATE tickets
 SET status = 'closed', closed_at = now(), closed_by_user_id = $2, updated_at = now(), last_activity_at = now()
-WHERE id = $1`, ticketID, session.UserID)
+WHERE id = $1`, ticketID, session.UserID); err != nil {
+				return nil, false, errs.CreatePGError(err, "工单", "Failed to close ticket").AppendDetails("工单关闭失败")
+			}
+			if err := insertStateEvent(ctx, tx, ticketID, model.EventTypeClosed, session.UserID); err != nil {
+				return nil, false, err
+			}
 		} else {
-			_, err = tx.Exec(ctx, `
+			if _, err := tx.Exec(ctx, `
 UPDATE tickets
 SET status = 'open', closed_at = NULL, closed_by_user_id = NULL, updated_at = now(), last_activity_at = now()
-WHERE id = $1`, ticketID)
+WHERE id = $1`, ticketID); err != nil {
+				return nil, false, errs.CreatePGError(err, "工单", "Failed to reopen ticket").AppendDetails("工单重开失败")
+			}
+			if err := insertStateEvent(ctx, tx, ticketID, model.EventTypeReopened, session.UserID); err != nil {
+				return nil, false, err
+			}
 		}
-		if err != nil {
-			return nil, errs.CreatePGError(err, "工单", "Failed to update ticket status").AppendDetails("工单状态修改失败")
-		}
-		if _, err := tx.Exec(ctx, `
-INSERT INTO ticket_events (ticket_id, event_type, actor_user_id)
-VALUES ($1, $2::ticket_event_type, $3)`, ticketID, string(event), session.UserID); err != nil {
-			return nil, errs.CreatePGError(err, "工单事件", "Failed to insert ticket event").AppendDetails("工单事件写入失败")
-		}
+		changed = true
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, errs.CreateAndLogInternalError(err, "Failed to commit status transaction").AppendDetails("工单状态修改失败")
+	if update.Locked != nil && !authz.CanLock(session) {
+		return nil, false, errs.PermissionDeniedError().AppendDetails("权限不足").Seal()
 	}
-	return Get(ctx, ticketID)
-}
-
-// SetLocked 锁定或解锁；只允许 tickets.lock。
-func SetLocked(ctx context.Context, session *model.Session, ticketID int64, locked bool) (*model.Ticket, *errs.Error) {
-	if !authz.CanLock(session) {
-		return nil, errs.PermissionDeniedError().AppendDetails("权限不足").Seal()
-	}
-	tx, e := db.R.Pool.Begin(ctx)
-	if e != nil {
-		return nil, errs.CreateAndLogInternalError(e, "Failed to begin lock transaction").AppendDetails("工单锁定失败")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT true FROM tickets WHERE id = $1 FOR UPDATE`, ticketID).Scan(&exists); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, errs.NotFoundError().AppendDetails("工单不存在").Seal()
-		}
-		return nil, errs.CreatePGError(err, "工单", "Failed to lock ticket").AppendDetails("工单锁定失败")
-	}
-
-	event := model.EventTypeUnlocked
-	if locked {
-		event = model.EventTypeLocked
-		_, err := tx.Exec(ctx, `
+	if update.Locked != nil && *update.Locked != ticket.Locked {
+		if *update.Locked {
+			if _, err := tx.Exec(ctx, `
 UPDATE tickets
 SET locked = true, locked_at = now(), locked_by_user_id = $2, updated_at = now()
-WHERE id = $1`, ticketID, session.UserID)
-		if err != nil {
-			return nil, errs.CreatePGError(err, "工单", "Failed to lock ticket").AppendDetails("工单锁定失败")
-		}
-	} else {
-		_, err := tx.Exec(ctx, `
+WHERE id = $1`, ticketID, session.UserID); err != nil {
+				return nil, false, errs.CreatePGError(err, "工单", "Failed to lock ticket").AppendDetails("工单锁定失败")
+			}
+			if err := insertStateEvent(ctx, tx, ticketID, model.EventTypeLocked, session.UserID); err != nil {
+				return nil, false, err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `
 UPDATE tickets
 SET locked = false, locked_at = NULL, locked_by_user_id = NULL, updated_at = now()
-WHERE id = $1`, ticketID)
-		if err != nil {
-			return nil, errs.CreatePGError(err, "工单", "Failed to unlock ticket").AppendDetails("工单解锁失败")
+WHERE id = $1`, ticketID); err != nil {
+				return nil, false, errs.CreatePGError(err, "工单", "Failed to unlock ticket").AppendDetails("工单解锁失败")
+			}
+			if err := insertStateEvent(ctx, tx, ticketID, model.EventTypeUnlocked, session.UserID); err != nil {
+				return nil, false, err
+			}
+		}
+		changed = true
+	}
+
+	if changed {
+		if err := touchTicket(ctx, tx, ticketID); err != nil {
+			return nil, false, errs.CreatePGError(err, "工单", "Failed to touch ticket").AppendDetails("工单状态修改失败")
 		}
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, errs.CreateAndLogInternalError(err, "Failed to commit state transaction").AppendDetails("工单状态修改失败")
+	}
+	updated, getErr := Get(ctx, ticketID)
+	if getErr != nil {
+		return nil, false, getErr
+	}
+	return updated, changed, nil
+}
+
+func insertStateEvent(ctx context.Context, tx pgx.Tx, ticketID int64, event model.EventType, actorID int64) *errs.Error {
 	if _, err := tx.Exec(ctx, `
 INSERT INTO ticket_events (ticket_id, event_type, actor_user_id)
-VALUES ($1, $2::ticket_event_type, $3)`, ticketID, string(event), session.UserID); err != nil {
-		return nil, errs.CreatePGError(err, "工单事件", "Failed to insert ticket event").AppendDetails("工单事件写入失败")
+VALUES ($1, $2::ticket_event_type, $3)`, ticketID, string(event), actorID); err != nil {
+		return errs.CreatePGError(err, "工单事件", "Failed to insert ticket event").AppendDetails("工单事件写入失败")
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, errs.CreateAndLogInternalError(err, "Failed to commit lock transaction").AppendDetails("工单锁定失败")
-	}
-	return Get(ctx, ticketID)
+	return nil
 }
 
 func Events(ctx context.Context, ticketID int64) ([]*model.Event, *errs.Error) {
@@ -350,20 +387,4 @@ FROM ticket_events WHERE ticket_id = $1 ORDER BY id`, ticketID)
 		return nil, errs.CreatePGError(err, "工单事件", "Failed to iterate ticket events").AppendDetails("工单事件读取失败")
 	}
 	return events, nil
-}
-
-func canModifyStatus(session *model.Session, ticket *model.Ticket, asAdmin bool) bool {
-	if session == nil || ticket == nil {
-		return false
-	}
-	if session.Banned {
-		return ticket.CreatorUserID == session.UserID && ticket.Type == model.TicketTypeAppeal
-	}
-	if asAdmin {
-		return authz.CanWriteAny(session)
-	}
-	if ticket.CreatorUserID != session.UserID {
-		return false
-	}
-	return session.IsTicket || session.HasPermission("student_id:ticket.write") || authz.CanWriteAny(session)
 }

@@ -67,7 +67,7 @@ func TicketJSON(session *model.Session, t *model.Ticket) gin.H {
 			IsAdmin:   authz.IsAdmin(session),
 			CanReply:  authz.CanReply(session, t),
 			CanClose:  authz.CanClose(session, t),
-			CanReopen: t.Status == model.TicketStatusClosed && authz.CanClose(session, t),
+			CanReopen: authz.CanReopen(session, t),
 			CanLock:   authz.CanLock(session),
 		},
 	}

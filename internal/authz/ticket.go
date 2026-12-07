@@ -43,13 +43,39 @@ func CanCreateType(s *model.Session, typ model.TicketType) bool {
 	if s.Banned {
 		return typ == model.TicketTypeAppeal
 	}
-	if typ == model.TicketTypeAppeal {
+	if typ == model.TicketTypeAppeal || s.IsTicket {
 		return false
 	}
-	if s.IsTicket {
+	return s.HasPermission(studentid.PermTicketWrite) || CanWriteAny(s)
+}
+
+// CanReadOwn 判断当前会话是否可以读取自己的工单列表。
+// 工单令牌和封禁用户只能查看自己的申诉；普通用户需要 ticket.read 或任一管理端读能力。
+func CanReadOwn(s *model.Session) bool {
+	if s == nil {
+		return false
+	}
+	if s.Banned || s.IsTicket {
 		return true
 	}
-	return s.HasPermission(studentid.PermTicketWrite) || CanWriteAny(s)
+	return s.HasPermission(studentid.PermTicketRead) || CanReadAny(s)
+}
+
+// CanReadTicket 判断当前会话是否可以读取指定工单。
+func CanReadTicket(s *model.Session, ticket *model.Ticket) bool {
+	if s == nil || ticket == nil {
+		return false
+	}
+	if s.Banned {
+		return ticket.CreatorUserID == s.UserID && ticket.Type == model.TicketTypeAppeal
+	}
+	if ticket.CreatorUserID == s.UserID {
+		if s.IsTicket {
+			return true
+		}
+		return s.HasPermission(studentid.PermTicketRead) || CanReadAny(s)
+	}
+	return CanReadAny(s)
 }
 
 // CanAccessTicket 判断当前会话是否可查看工单。
@@ -66,24 +92,42 @@ func CanAccessTicket(s *model.Session, ticket *model.Ticket) bool {
 	return CanReadAny(s)
 }
 
-// CanReply 判断当前会话是否能回复工单。
+// CanReply 判断当前会话是否能回复工单；关闭或锁定后都不能回复。
 func CanReply(s *model.Session, ticket *model.Ticket) bool {
+	if !canMutate(s, ticket) || ticket.Locked || ticket.Status != model.TicketStatusOpen {
+		return false
+	}
+	return true
+}
+
+// CanClose 判断当前会话是否能关闭工单；只对未锁定的打开工单成立。
+func CanClose(s *model.Session, ticket *model.Ticket) bool {
+	if !canMutate(s, ticket) || ticket.Locked || ticket.Status != model.TicketStatusOpen {
+		return false
+	}
+	return true
+}
+
+// CanReopen 判断当前会话是否能重开工单；关闭后只能重开，不能直接回复。
+func CanReopen(s *model.Session, ticket *model.Ticket) bool {
+	if !canMutate(s, ticket) || ticket.Locked || ticket.Status != model.TicketStatusClosed {
+		return false
+	}
+	return true
+}
+
+func canMutate(s *model.Session, ticket *model.Ticket) bool {
 	if s == nil || ticket == nil {
 		return false
 	}
 	if s.Banned {
-		return ticket.CreatorUserID == s.UserID && ticket.Type == model.TicketTypeAppeal && !ticket.Locked
+		return ticket.CreatorUserID == s.UserID && ticket.Type == model.TicketTypeAppeal
 	}
-	if ticket.Locked {
-		return CanWriteAny(s)
+	if s.IsTicket {
+		return ticket.CreatorUserID == s.UserID
 	}
 	if ticket.CreatorUserID == s.UserID {
-		return s.IsTicket || s.HasPermission(studentid.PermTicketWrite) || CanWriteAny(s)
+		return s.HasPermission(studentid.PermTicketWrite) || CanWriteAny(s)
 	}
 	return CanWriteAny(s)
-}
-
-// CanClose 判断当前会话是否能关闭/重开工单。
-func CanClose(s *model.Session, ticket *model.Ticket) bool {
-	return CanReply(s, ticket)
 }

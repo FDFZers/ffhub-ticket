@@ -21,6 +21,7 @@ import (
 	cryptosvc "ffhub-ticket/internal/platform/crypto"
 	"ffhub-ticket/internal/platform/db"
 	"ffhub-ticket/internal/service/notify"
+	"ffhub-ticket/internal/service/permsync"
 	"ffhub-ticket/internal/service/studentid"
 )
 
@@ -73,6 +74,21 @@ func main() {
 
 	studentid.Init()
 	notify.Init()
+	var syncErr error
+	for attempt := 1; attempt <= 10; attempt++ {
+		syncErr = permsync.Sync(context.Background())
+		if syncErr == nil {
+			break
+		}
+		slog.Warn("Failed to sync ticket permissions", "attempt", attempt, "error", syncErr)
+		if attempt < 10 {
+			time.Sleep(3 * time.Second)
+		}
+	}
+	if syncErr != nil {
+		slog.Error("Error syncing ticket permissions", "error", syncErr)
+		os.Exit(1)
+	}
 
 	// 主服务与健康检查服务分开监听：前者对外，后者供容器探针使用。
 	r, healthcheckR := gin.New(), gin.New()

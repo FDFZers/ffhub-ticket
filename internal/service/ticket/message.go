@@ -12,7 +12,7 @@ import (
 	"ffhub-ticket/internal/platform/db"
 )
 
-// CreateMessage 在事务中写入消息并刷新工单活动时间；asAdmin 决定作者类型和权限。
+// CreateMessage 在事务中写入消息并刷新工单活动时间；关闭或锁定后拒绝回复。
 func CreateMessage(ctx context.Context, session *model.Session, ticketID int64, body string, asAdmin bool) (*model.Message, *errs.Error) {
 	tx, e := db.R.Pool.Begin(ctx)
 	if e != nil {
@@ -23,11 +23,12 @@ func CreateMessage(ctx context.Context, session *model.Session, ticketID int64, 
 	var (
 		creatorID int64
 		typ       string
+		status    string
 		locked    bool
 	)
 	err := tx.QueryRow(ctx, `
-SELECT creator_user_id, type::text, locked FROM tickets WHERE id = $1 FOR UPDATE`, ticketID).
-		Scan(&creatorID, &typ, &locked)
+SELECT creator_user_id, type::text, status::text, locked FROM tickets WHERE id = $1 FOR UPDATE`, ticketID).
+		Scan(&creatorID, &typ, &status, &locked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errs.NotFoundError().AppendDetails("工单不存在").Seal()
 	}
@@ -35,8 +36,8 @@ SELECT creator_user_id, type::text, locked FROM tickets WHERE id = $1 FOR UPDATE
 		return nil, errs.CreatePGError(err, "工单", "Failed to lock ticket").AppendDetails("消息发送失败")
 	}
 
-	light := &model.Ticket{ID: ticketID, CreatorUserID: creatorID, Type: model.TicketType(typ), Locked: locked}
-	if !canReply(session, light, asAdmin) {
+	light := &model.Ticket{ID: ticketID, CreatorUserID: creatorID, Type: model.TicketType(typ), Status: model.TicketStatus(status), Locked: locked}
+	if !authz.CanReply(session, light) {
 		return nil, errs.PermissionDeniedError().AppendDetails("当前状态不允许回复").Seal()
 	}
 	authorType := model.AuthorTypeUser
@@ -115,11 +116,4 @@ FROM ticket_messages WHERE ticket_id = $1`
 		return nil, 0, errs.CreatePGError(err, "工单消息", "Failed to iterate messages").AppendDetails("消息列表读取失败")
 	}
 	return messages, count, nil
-}
-
-func canReply(session *model.Session, ticket *model.Ticket, asAdmin bool) bool {
-	if asAdmin {
-		return authz.CanWriteAny(session)
-	}
-	return authz.CanReply(session, ticket)
 }

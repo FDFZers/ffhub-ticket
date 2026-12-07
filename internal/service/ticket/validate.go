@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"ffhub-ticket/internal/authz"
 	"ffhub-ticket/internal/errs"
 	"ffhub-ticket/internal/model"
 )
@@ -37,11 +38,14 @@ func ValidateCreate(session *model.Session, in *CreateInput) (*PreparedCreate, *
 	if in.Type == model.TicketTypeReportContent || in.Type == model.TicketTypeReportComment {
 		return nil, errs.BadRequestError().AppendDetails("内容/评论举报暂未开放")
 	}
-	if !canCreateType(session, in.Type) {
+	if !authz.CanCreateType(session, in.Type) {
 		if in.Type == model.TicketTypeAppeal {
 			return nil, errs.ForbiddenError().AppendDetails("申诉工单仅对封禁用户开放")
 		}
-		return nil, errs.ForbiddenError().AppendDetails("当前账号只能提交申诉")
+		if session != nil && session.Banned {
+			return nil, errs.ForbiddenError().AppendDetails("封禁用户只能提交申诉")
+		}
+		return nil, errs.ForbiddenError().AppendDetails("权限不足")
 	}
 
 	title := strings.TrimSpace(in.Title)
@@ -71,17 +75,4 @@ func ValidateMessage(session *model.Session, ticket *model.Ticket, body string) 
 		return "", errs.BadRequestError().AppendDetails(fmt.Sprintf("消息内容不能超过 %d 个字符", maxBodyRunes))
 	}
 	return body, nil
-}
-
-func canCreateType(session *model.Session, typ model.TicketType) bool {
-	if session == nil {
-		return false
-	}
-	if session.Banned {
-		return typ == model.TicketTypeAppeal
-	}
-	if typ == model.TicketTypeAppeal {
-		return false
-	}
-	return true
 }

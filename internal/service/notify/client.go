@@ -39,7 +39,7 @@ func Init() {
 	defaultClient = &Client{
 		httpClient: &http.Client{Timeout: 10 * time.Second, Transport: transport},
 		baseURL:    strings.TrimRight(cfg.C.StudentIDAPIBaseURL, "/"),
-		secret:     strings.TrimSpace(cfg.C.TicketServiceSecret),
+		secret:     strings.TrimSpace(cfg.C.StudentIDAppSecret),
 	}
 }
 
@@ -92,7 +92,7 @@ func (c *Client) send(ctx context.Context, req request) error {
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("X-Ticket-Service-Secret", c.secret)
+	httpReq.SetBasicAuth("ffhub_ticket", c.secret)
 
 	res, err := c.httpClient.Do(httpReq)
 	if err != nil {

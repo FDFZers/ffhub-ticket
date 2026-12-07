@@ -75,6 +75,28 @@ func RequirePermission(permissions ...string) gin.HandlerFunc {
 	}
 }
 
+// RequireAnyPermission 要求 user 令牌至少拥有一个指定权限。
+func RequireAnyPermission(permissions ...string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		session := httpx.GetSession(c)
+		if session == nil {
+			errs.InvalidTokenError().AppendDetails("未提供令牌").Abort(c)
+			return
+		}
+		if session.IsTicket || session.Banned {
+			errs.PermissionDeniedError().AppendDetails("当前账号无权执行该操作").Abort(c)
+			return
+		}
+		for _, permission := range permissions {
+			if session.HasPermission(permission) {
+				c.Next()
+				return
+			}
+		}
+		errs.PermissionDeniedError().AppendDetails("权限不足").Abort(c)
+	}
+}
+
 func bearerToken(c *gin.Context) (string, bool) {
 	header := c.GetHeader("Authorization")
 	token, found := strings.CutPrefix(header, "Bearer ")

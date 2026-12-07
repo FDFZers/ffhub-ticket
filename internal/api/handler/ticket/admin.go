@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strconv"
 
+	"ffhub-ticket/internal/model"
+
 	"github.com/gin-gonic/gin"
 
 	"ffhub-ticket/internal/api/dto"
@@ -100,56 +102,48 @@ func createAdminMessageHandler(c *gin.Context) *errs.Error {
 	return nil
 }
 
-func closeAnyTicketHandler(c *gin.Context) *errs.Error { return setAnyStatus(c, true) }
-
-func reopenAnyTicketHandler(c *gin.Context) *errs.Error { return setAnyStatus(c, false) }
-
-func setAnyStatus(c *gin.Context, closed bool) *errs.Error {
+func updateAnyTicketStatusHandler(c *gin.Context) *errs.Error {
 	session := httpx.MustSession(c)
 	id, err := httpx.ParseID(c, "ticketID", "工单")
 	if err != nil {
 		return err
 	}
-	updated, err := ticketsvc.SetClosed(c.Request.Context(), session, id, closed, true)
+	var req updateStatusRequest
+	if err := httpx.BindJSON(c, &req); err != nil {
+		return err
+	}
+	update, err := req.stateUpdate(true)
 	if err != nil {
 		return err
 	}
-	if updated.CreatorUserID != session.UserID {
-		if closed {
-			notifysvc.SendStatusAsync(c.Request.Context(), updated.CreatorUserID, updated.ID,
-				"工单已关闭", "你的工单已被关闭", "你的工单 #"+strconv.FormatInt(updated.ID, 10)+" 已被关闭。")
-		} else {
-			notifysvc.SendStatusAsync(c.Request.Context(), updated.CreatorUserID, updated.ID,
-				"工单已重开", "你的工单已被重新打开", "你的工单 #"+strconv.FormatInt(updated.ID, 10)+" 已被重新打开。")
-		}
+	updated, changed, err := ticketsvc.SetState(c.Request.Context(), session, id, update, true)
+	if err != nil {
+		return err
+	}
+	if changed && updated.CreatorUserID != session.UserID {
+		notifyStateChange(c, updated.CreatorUserID, updated.ID, req)
 	}
 	c.JSON(http.StatusOK, gin.H{"ticket": dto.TicketJSON(session, updated)})
 	return nil
 }
 
-func lockTicketHandler(c *gin.Context) *errs.Error { return setLocked(c, true) }
-
-func unlockTicketHandler(c *gin.Context) *errs.Error { return setLocked(c, false) }
-
-func setLocked(c *gin.Context, locked bool) *errs.Error {
-	session := httpx.MustSession(c)
-	id, err := httpx.ParseID(c, "ticketID", "工单")
-	if err != nil {
-		return err
+func notifyStateChange(c *gin.Context, userID, ticketID int64, req updateStatusRequest) {
+	contentID := strconv.FormatInt(ticketID, 10)
+	switch {
+	case req.Status != nil && req.Locked == nil && *req.Status == string(model.TicketStatusClosed):
+		notifysvc.SendStatusAsync(c.Request.Context(), userID, ticketID,
+			"工单已关闭", "你的工单已被关闭", "你的工单 #"+contentID+" 已被关闭。")
+	case req.Status != nil && req.Locked == nil:
+		notifysvc.SendStatusAsync(c.Request.Context(), userID, ticketID,
+			"工单已重开", "你的工单已被重新打开", "你的工单 #"+contentID+" 已被重新打开。")
+	case req.Locked != nil && req.Status == nil && *req.Locked:
+		notifysvc.SendStatusAsync(c.Request.Context(), userID, ticketID,
+			"工单已锁定", "你的工单已被锁定", "你的工单 #"+contentID+" 已被锁定。")
+	case req.Locked != nil && req.Status == nil:
+		notifysvc.SendStatusAsync(c.Request.Context(), userID, ticketID,
+			"工单已解锁", "你的工单已解锁", "你的工单 #"+contentID+" 已解锁。")
+	default:
+		notifysvc.SendStatusAsync(c.Request.Context(), userID, ticketID,
+			"工单状态已更新", "你的工单状态已更新", "你的工单 #"+contentID+" 状态已更新。")
 	}
-	updated, err := ticketsvc.SetLocked(c.Request.Context(), session, id, locked)
-	if err != nil {
-		return err
-	}
-	if updated.CreatorUserID != session.UserID {
-		if locked {
-			notifysvc.SendStatusAsync(c.Request.Context(), updated.CreatorUserID, updated.ID,
-				"工单已锁定", "你的工单已被锁定", "你的工单 #"+strconv.FormatInt(updated.ID, 10)+" 已被锁定。")
-		} else {
-			notifysvc.SendStatusAsync(c.Request.Context(), updated.CreatorUserID, updated.ID,
-				"工单已解锁", "你的工单已解锁", "你的工单 #"+strconv.FormatInt(updated.ID, 10)+" 已解锁。")
-		}
-	}
-	c.JSON(http.StatusOK, gin.H{"ticket": dto.TicketJSON(session, updated)})
-	return nil
 }
